@@ -1,10 +1,10 @@
 {% extends 'base.html' %}
 
 {% block nav_actions %}
-  {% if current_user.role in ["admin", "maintainer"] %}
-  <a href="/admin" class="icon-btn" title="Admin"><i class="fa-solid fa-gear"></i></a>
+  {% if current_user.role == "admin" %}
+  <a href="{{ url_for('admin') }}" class="icon-btn" title="Admin"><i class="fa-solid fa-gear"></i></a>
   {% endif %}
-  <a href="/logout" class="icon-btn" title="Sign out"><i class="fa-solid fa-arrow-right-from-bracket"></i></a>
+  <a href="{{ url_for('logout') }}" class="icon-btn" title="Sign out"><i class="fa-solid fa-arrow-right-from-bracket"></i></a>
 {% endblock %}
 
 {% block content %}
@@ -17,7 +17,7 @@
   <div class="toolbar">
 
     {% if current_user.role in ["admin", "maintainer"] %}
-    <form action="/upload" method="post" enctype="multipart/form-data" id="uploadForm" style="display:contents">
+    <form action="{{ url_for('upload_file') }}" method="post" enctype="multipart/form-data" id="uploadForm" style="display:contents">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
       <input type="hidden" name="overwrite" id="uploadOverwrite" value="" />
       <label class="upload-label" for="uploadFileInput" id="uploadLabel">
@@ -31,7 +31,7 @@
     </form>
     {% endif %}
 
-    <form id="searchForm" action="/search" method="get" style="display:contents" onsubmit="return validateSearch()">
+    <form id="searchForm" action="{{ url_for('search') }}" method="get" style="display:contents" onsubmit="return validateSearch()">
       <div class="search-wrap">
         <i class="fa-solid fa-magnifying-glass search-icon"></i>
         <input class="search-input" type="search" id="searchInput" name="query"
@@ -79,10 +79,10 @@
     {% for file in files %}
     {% set starts = letter_starts.get(file.file) %}
     <div class="pdf-card{% if file.file == found %} found{% endif %}"{% if starts %} id="letter-{{ '0' if starts == '#' else starts }}"{% endif %}>
-      <a href="{{ url_for('read_book', filename=file.file) }}" target="_blank" class="card-img-link">
+      <a href="{{ url_for('read_book', filename=file.file) }}" class="card-img-link">
         <div class="thumb-wrap">
           <img src="{{ url_for('uploaded_file', filename=file.thumbnail) }}" alt="{{ file.file }}" loading="lazy"
-            onerror="this.onerror=null;this.src='/static/pdf-file.png';this.classList.add('fallback-icon');" />
+            onerror="this.onerror=null;this.src='{{ url_for('static', filename='pdf-file.png') }}';this.classList.add('fallback-icon');" />
         </div>
       </a>
       {% set starred = file.file in favourites %}
@@ -100,7 +100,7 @@
       </form>
       {% endif %}
       <div class="card-footer">
-        <a href="{{ url_for('read_book', filename=file.file) }}" target="_blank" class="pdf-name"
+        <a href="{{ url_for('read_book', filename=file.file) }}" class="pdf-name"
           title="{{ file.file | display_title }}">
           {{ file.file | display_title | shorten_middle(32) }}
         </a>
@@ -228,14 +228,15 @@
     }
   });
 
-  /* Books open in another tab; catch up on return. The short wait lets the
-     reader finish saving its page. */
-  document.addEventListener('visibilitychange', function () {
+  /* Catch up on return from a book, in this tab or another. The short wait lets
+     the reader finish saving its page. */
+  function refreshRecent() {
     if (document.hidden || !recentBox) return;
     setTimeout(function () {
       fetch({{ url_for('recent_row') | tojson }}).then(checked).then(showRecent).catch(function () {});
     }, 300);
-  });
+  }
+  document.addEventListener('visibilitychange', refreshRecent);
 
   /* Bring the book from "Show" (?find=) into view. */
   var foundCard = document.querySelector('.pdf-card.found');
@@ -243,9 +244,16 @@
 
   /* After Back, browsers may restore the last picked option over an older list;
      go back to the order this page was rendered with. */
-  window.addEventListener('pageshow', function () {
+  window.addEventListener('pageshow', function (event) {
     var options = document.getElementById('sort').options;
     for (var i = 0; i < options.length; i++) options[i].selected = options[i].defaultSelected;
+
+    /* Back from a book: the browser may be showing the page as it was before. */
+    var navigation = performance.getEntriesByType('navigation')[0];
+    if (event.persisted || (navigation && navigation.type === 'back_forward')) {
+      if ({{ (sort_order == 'recent') | tojson }}) window.location.reload();
+      else refreshRecent();
+    }
   });
 
   /* ── Upload ── */
@@ -295,7 +303,7 @@
     /* Only the check needs guarding; once a modal is open it covers the button. */
     var submitBtn = document.getElementById('uploadSubmitBtn');
     submitBtn.disabled = true;
-    fetch('/upload/check?name=' + encodeURIComponent(name))
+    fetch({{ url_for('upload_check') | tojson }} + '?name=' + encodeURIComponent(name))
       .then(function(r) { return r.json(); })
       .finally(function() { submitBtn.disabled = false; })
       .then(function(data) {

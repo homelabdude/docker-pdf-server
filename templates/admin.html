@@ -3,8 +3,8 @@
 {% block title %}Admin — PDF Library{% endblock %}
 
 {% block nav_actions %}
-  <a href="/" class="icon-btn" title="Back to library"><i class="fa-solid fa-arrow-left"></i></a>
-  <a href="/logout" class="icon-btn" title="Sign out"><i class="fa-solid fa-arrow-right-from-bracket"></i></a>
+  <a href="{{ url_for('index') }}" class="icon-btn" title="Back to library"><i class="fa-solid fa-arrow-left"></i></a>
+  <a href="{{ url_for('logout') }}" class="icon-btn" title="Sign out"><i class="fa-solid fa-arrow-right-from-bracket"></i></a>
 {% endblock %}
 
 {% block content %}

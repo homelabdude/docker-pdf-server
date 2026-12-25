@@ -14,6 +14,18 @@ function fail(error) {
   status.append(link);
 }
 
+/* Go back to the same page, sort and search in the library when the book was
+   opened from there. Otherwise the link opens the library's first page. */
+$('backToLibrary').addEventListener('click', (event) => {
+  if (event.ctrlKey || event.metaKey || event.shiftKey || !document.referrer) return;
+  const from = new URL(document.referrer);
+  if (from.origin === location.origin && config.libraryUrls.includes(from.pathname)
+      && history.length > 1) {
+    event.preventDefault();
+    history.back();
+  }
+});
+
 async function start() {
   const base = new URL(config.pdfjsUrl, location.href).href;
   const pdfjs = await import(base + 'build/pdf.min.mjs');
@@ -63,17 +75,19 @@ async function start() {
 
   let saved = null;
   let saveTimer;
-  function save() {
+  function save(initial = false) {
     clearTimeout(saveTimer);
     const page = viewer.currentPageNumber;
     if (page === saved) return;
     saved = page;
+    const body = new URLSearchParams({
+      filename: config.filename, page, pages: viewer.pagesCount, csrf_token: config.csrfToken,
+    });
+    if (initial) body.set('initial', '1'); // must not replace a page saved earlier
     fetch(config.progressUrl, {
       method: 'POST',
       keepalive: true, // finishes even if the tab is closing
-      body: new URLSearchParams({
-        filename: config.filename, page, pages: viewer.pagesCount, csrf_token: config.csrfToken,
-      }),
+      body,
     }).then((r) => {
       /* A signed-out session answers with a redirect to the login page. */
       if (r.ok && !r.redirected) {
@@ -107,7 +121,7 @@ async function start() {
     $('pageNumber').max = viewer.pagesCount;
     $('pageCount').textContent = `of ${viewer.pagesCount}`;
     showPage(first);
-    save();
+    save(true);
     viewer.pagesPromise.then(() => {
       if (!moved) viewer.currentPageNumber = first;
     });
@@ -116,7 +130,7 @@ async function start() {
     showPage(pageNumber);
     if (!moved) return;
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(save, 1000);
+    saveTimer = setTimeout(() => save(), 1000);
   });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && moved && viewer.pagesCount) save();

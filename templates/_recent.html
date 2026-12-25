@@ -7,7 +7,7 @@
   <div class="recent-row">
     {% for file in recent %}
     <div class="recent-item">
-      <a href="{{ url_for('read_book', filename=file.file) }}" target="_blank" title="{{ file.file | display_title }}">
+      <a href="{{ url_for('read_book', filename=file.file) }}" title="{{ file.file | display_title }}">
         <img src="{{ url_for('uploaded_file', filename=file.thumbnail) }}" alt=""
           onerror="this.onerror=null;this.src='{{ url_for('static', filename='pdf-file.png') }}';" />
         <span>

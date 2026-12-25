@@ -1,2 +1,0 @@
-pdfjs-dist 6.5.438 (legacy build), from https://www.npmjs.com/package/pdfjs-dist
-Unmodified. The scripting sandbox (quickjs) is left out: PDF JavaScript is never run.

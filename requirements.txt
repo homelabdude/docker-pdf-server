@@ -25,3 +25,7 @@ typing_extensions==4.16.0
 PyMuPDF==2.1
 WTForms==3.3.2
 Werkzeug==3.1.9
+gevent==26.9.0
+greenlet==3.5.6
+zope.event==6.2
+zope.interface==8.7
