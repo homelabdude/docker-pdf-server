@@ -1,12 +1,12 @@
-Authlib==1.9.1
+Authlib==1.9.3
 blinker==1.9.0
 certifi==2026.10.23
 cffi==2.1.1
 charset-normalizer==3.5.2
 cryptography==50.0.2
 idna==3.20
-joserfc==1.7.7
-pycparser==3.11
+joserfc==1.8.0
+pycparser==3.12
 requests==2.34.2
 urllib3==2.8.0
 click==8.5.0
@@ -22,6 +22,6 @@ MarkupSafe==3.0.4
 packaging==26.3
 SQLAlchemy==2.1.6
 typing_extensions==4.16.0
-PyMuPDF==2.0
-WTForms==3.3.0
+PyMuPDF==2.1
+WTForms==3.3.2
 Werkzeug==3.1.9
