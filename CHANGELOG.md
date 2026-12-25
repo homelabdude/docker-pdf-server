@@ -1,3 +1,10 @@
+# [1.12.0-beta.1](https://github.com/homelabdude/docker-pdf-server/compare/v1.11.0...v1.12.0-beta.1) (2026-12-25)
+
+
+### Features
+
+* Library version bumps ([451a8a0](https://github.com/homelabdude/docker-pdf-server/commit/451a8a08823edf0605d657450a013fc90c3edd33))
+
 # [1.11.0](https://github.com/homelabdude/docker-pdf-server/compare/v1.10.0...v1.11.0) (2026-10-29)
 
 
