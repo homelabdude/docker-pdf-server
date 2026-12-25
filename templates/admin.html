@@ -60,7 +60,20 @@
               {% if user.locked %}<span class="sso-badge" title="Locked after too many failed logins" style="background:#b91c1c;color:#fff;">LOCKED</span>{% endif %}
               {% if user.name %}<div class="user-subtext">{{ user.name }}</div>{% endif %}
             </td>
-            <td class="user-subtext">{{ user.email or '—' }}</td>
+            <td class="user-subtext">
+              {% if user.oidc_sub %}
+              <span title="Updated from SSO at each sign-in">{{ user.email or '—' }}</span>
+              {% else %}
+              <form method="POST" action="{{ url_for('update_user_email') }}" class="email-form">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+                <input type="hidden" name="user_id" value="{{ user.id }}" />
+                <input type="email" name="email" value="{{ user.email or '' }}" placeholder="Add email" maxlength="255"
+                  autocomplete="off" aria-label="Email for {{ user.username }}"
+                  oninput="this.form.classList.toggle('changed', this.value !== this.defaultValue)" />
+                <button type="submit" class="link-btn">Save</button>
+              </form>
+              {% endif %}
+            </td>
             <td>
               <form method="POST" action="{{ url_for('update_user_role') }}">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />

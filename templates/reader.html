@@ -1,0 +1,51 @@
+{% extends 'base.html' %}
+
+{% block title %}{{ filename | display_title }}{% endblock %}
+
+{% block head %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='pdfjs/web/pdf_viewer.css') }}" />
+{% endblock %}
+
+{% block nav %}{% endblock %}
+
+{% block content %}
+<div class="reader">
+  <div class="reader-bar">
+    <a href="{{ url_for('index') }}" class="icon-btn" title="Library" aria-label="Library"><i class="fa-solid fa-book-open"></i></a>
+    <span class="reader-title" title="{{ filename | display_title }}">{{ filename | display_title }}</span>
+    <div class="reader-group">
+      <button type="button" class="icon-btn" id="prevPage" title="Previous page" aria-label="Previous page"><i class="fa-solid fa-chevron-left"></i></button>
+      <input type="number" id="pageNumber" min="1" value="{{ start_page }}" aria-label="Page" />
+      <span id="pageCount"></span>
+      <button type="button" class="icon-btn" id="nextPage" title="Next page" aria-label="Next page"><i class="fa-solid fa-chevron-right"></i></button>
+    </div>
+    <div class="reader-group">
+      <button type="button" class="icon-btn" id="zoomOut" title="Zoom out" aria-label="Zoom out"><i class="fa-solid fa-minus"></i></button>
+      <button type="button" class="icon-btn" id="zoomFit" title="Fit to window" aria-label="Fit to window"><i class="fa-solid fa-expand"></i></button>
+      <button type="button" class="icon-btn" id="zoomIn" title="Zoom in" aria-label="Zoom in"><i class="fa-solid fa-plus"></i></button>
+    </div>
+    <input type="search" id="findInput" placeholder="Find in book…" aria-label="Find in book" />
+    <a href="{{ url_for('uploaded_file', filename=filename) }}" class="icon-btn" id="openOriginal"
+      title="Open in the browser's viewer (print, download)" aria-label="Open in the browser's viewer"><i class="fa-solid fa-up-right-from-square"></i></a>
+  </div>
+  <div class="reader-body">
+    <p id="readerStatus" role="status">Loading…</p>
+    <div id="viewerContainer" tabindex="0"><div id="viewer" class="pdfViewer"></div></div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  window.READER = {{ {
+    'filename': filename,
+    'startPage': start_page,
+    'csrfToken': csrf_token(),
+    'bookUrl': url_for('uploaded_file', filename=filename),
+    'readUrl': url_for('read_book', filename=filename),
+    'progressUrl': url_for('save_progress'),
+    'pdfjsUrl': url_for('static', filename='pdfjs/'),
+  } | tojson }};
+</script>
+<script type="module" src="{{ url_for('static', filename='reader.js') }}"></script>
+{% endblock %}

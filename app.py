@@ -2,17 +2,22 @@ import fcntl
 import json
 import os
 import math
+import re
 import secrets
 import shutil
 import tempfile
 import time
 import threading
+import unicodedata
+from datetime import datetime
+from typing import NamedTuple
 from urllib.parse import urlparse, urljoin
 
 import pymupdf  # formerly imported as "fitz"
 from authlib.integrations.flask_client import OAuth
 from flask import (
     Flask,
+    abort,
     render_template,
     request,
     redirect,
@@ -33,8 +38,10 @@ from flask_login import (
 from flask_sqlalchemy import SQLAlchemy
 from flask_wtf import FlaskForm
 from flask_wtf.csrf import CSRFProtect
+from markupsafe import Markup
 from sqlalchemy import func, inspect, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from wtforms import StringField, PasswordField, SelectField, SubmitField
 from wtforms.validators import DataRequired, Optional
 from flask_paginate import Pagination
@@ -46,6 +53,20 @@ APP_USER = os.environ.get("DOCKER_PDF_SERVER_USER", "admin")
 APP_PASSWORD = os.environ.get("DOCKER_PDF_SERVER_PASSWORD", "password")
 ALLOWED_EXTENSIONS = {"pdf", "epub"}
 ROLES = [("reader", "Reader"), ("admin", "Admin"), ("maintainer", "Maintainer")]
+SORT_OPTIONS = [
+    ("newest", "Newest first"),
+    ("oldest", "Oldest first"),
+    ("name_asc", "Name A–Z"),
+    ("name_desc", "Name Z–A"),
+    ("recent", "Recently opened"),
+    ("size_desc", "Largest first"),
+    ("size_asc", "Smallest first"),
+]
+SORT_DEFAULT = "newest"
+# Books shown in the "Recently opened" row.
+RECENT_COUNT = 6
+# How long opening a book may wait for a busy database to record it (ms).
+HISTORY_TIMEOUT_MS = 500
 # Failed logins before a DB user is locked; 0 disables lockout. Admin-editable.
 LOGIN_LOCKOUT_DEFAULT = 5
 
@@ -177,6 +198,12 @@ class User(UserMixin, db.Model):
     oidc_sub = db.Column(db.String(255), unique=True)
     failed_logins = db.Column(db.Integer, nullable=False, default=0)
     locked = db.Column(db.Boolean, nullable=False, default=False)
+    # Part of the session cookie, because SQLite can give a deleted user's ID to
+    # a new account: without it the old session would sign in as that account.
+    session_token = db.Column(db.String(64), default=lambda: secrets.token_hex(16))
+
+    def get_id(self):
+        return f"{self.id}:{self.session_token}"
 
     def set_password(self, password):
         self.password_hash = generate_password_hash(password)
@@ -189,6 +216,33 @@ class Setting(db.Model):
     """Admin-editable key/value config, persisted so every worker agrees."""
     key = db.Column(db.String(64), primary_key=True)
     value = db.Column(db.String(255))
+
+
+# user_id in the next three tables is not a foreign key: the env-var admin is
+# user 0 and has no row in the user table.
+class UserPreference(db.Model):
+    user_id = db.Column(db.Integer, primary_key=True, autoincrement=False)
+    sort = db.Column(db.String(20))
+
+
+class ReadingHistory(db.Model):
+    """When each user last opened each book, and the page they were on."""
+    user_id = db.Column(db.Integer, primary_key=True, autoincrement=False)
+    filename = db.Column(db.String(255), primary_key=True)
+    opened_at = db.Column(db.Float, nullable=False)
+    page = db.Column(db.Integer)  # unset until opened in the built-in reader
+    pages = db.Column(db.Integer)
+
+
+class Favourite(db.Model):
+    user_id = db.Column(db.Integer, primary_key=True, autoincrement=False)
+    filename = db.Column(db.String(255), primary_key=True)
+
+
+class BookAdded(db.Model):
+    """When each book was first seen in the library."""
+    filename = db.Column(db.String(255), primary_key=True)
+    added_at = db.Column(db.Float, nullable=False)
 
 
 def get_max_failed_logins():
@@ -224,9 +278,17 @@ class UserForm(FlaskForm):
 
 @login_manager.user_loader
 def load_user(user_id):
-    if int(user_id) == 0:
+    if user_id == "0":
         return EnvAdminUser()
-    return db.session.get(User, int(user_id))
+    row_id, _, token = user_id.partition(":")
+    if not (row_id.isdecimal() and token):
+        return None  # session from before tokens were added
+    user = db.session.get(User, int(row_id))
+    if user and user.session_token and secrets.compare_digest(
+        token.encode(), user.session_token.encode()
+    ):
+        return user
+    return None
 
 
 def allowed_file(filename):
@@ -261,18 +323,185 @@ def requested_per_page():
     return max(4, min(120, per_page))
 
 
+def requested_sort():
+    """Sort order from the URL, else the one saved for this account."""
+    valid = {value for value, _ in SORT_OPTIONS}
+    choice = request.args.get("sort")
+    if choice in valid:
+        return choice
+    preference = db.session.get(UserPreference, current_user.id)
+    if preference and preference.sort in valid:
+        return preference.sort
+    return SORT_DEFAULT
+
+
+def record_opened(filename, page=None, pages=None):
+    """Remember that the current user opened a book, and the page they are on if
+    known. Never blocks reading it."""
+    key = {"user_id": current_user.id, "filename": filename}
+    try:
+        values = {"opened_at": time.time()}
+        if page is not None:
+            values.update(page=page, pages=pages)
+        with db.engine.connect() as conn:
+            conn.execute(text(f"PRAGMA busy_timeout = {HISTORY_TIMEOUT_MS}"))
+            try:
+                conn.execute(
+                    insert(ReadingHistory)
+                    .values(**key, **values)
+                    .on_conflict_do_update(index_elements=list(key), set_=values)
+                )
+                conn.commit()
+            finally:
+                conn.rollback()
+                # The connection goes back to the pool; restore SQLite's default.
+                conn.execute(text("PRAGMA busy_timeout = 5000"))
+    except SQLAlchemyError:
+        app.logger.exception("Could not record reading history")
+
+
+def reading_history():
+    """{filename: ReadingHistory} for the current user."""
+    return {row.filename: row for row in ReadingHistory.query.filter_by(user_id=current_user.id)}
+
+
+def favourite_names():
+    """Filenames the current user has marked as favourites."""
+    return {row.filename for row in Favourite.query.filter_by(user_id=current_user.id)}
+
+
+def in_library(filename):
+    """True if filename is a book in the library folder."""
+    return (
+        safe_name(filename)
+        and filename.endswith(".pdf")
+        and os.path.isfile(os.path.join(app.config["UPLOAD_FOLDER"], filename))
+    )
+
+
+def fold(text):
+    """Text without case or accents, for sorting and searching."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in decomposed if not unicodedata.combining(c)).casefold()
+
+
+def search_key(text):
+    """fold(), with each run of spaces, underscores and dashes as one space."""
+    return re.sub(r"[\s_\-–—]+", " ", fold(text))
+
+
+def matching_books(books, query):
+    """Books whose title contains query. The extension isn't part of the title,
+    but a full filename still finds its book."""
+    query = re.sub(r"(?<=.)\.pdf$", "", query, flags=re.IGNORECASE)
+    wanted = search_key(query).strip()
+    if not wanted:  # only separators, e.g. "_": match them literally
+        return [book for book in books if query in display_title(book.name)]
+    return [book for book in books if wanted in search_key(display_title(book.name))]
+
+
+def natural_key(text):
+    """Sort key that ignores case, accents, separators, leading punctuation and a
+    leading article, and compares digit runs as numbers: "Vol_2" < "Vol3" <
+    "Vol 10", "Éclair" sorts under E and "“The Hobbit”" under H."""
+    plain = re.sub(r"^[\W_]+", "", fold(text))
+    # Not an article when a dash follows, as in "A - Z of Birds".
+    plain = re.sub(r"^(?:the|an|a)[\s_]+(?![\s_\-–—])[\W_]*(?=[^\W_])", "", plain)
+    # Tag each token so numbers and words never get compared with each other.
+    return [
+        (0, int(token), "") if token.isdecimal() else (1, 0, token)
+        for token in re.findall(r"\d+|[^\d\s_\-–—]+", plain)
+    ]
+
+
+def index_letter(filename):
+    """Jump-bar heading for a book: A–Z, "#" (digits, symbols) or "Other".
+
+    Derived from the sort key, so each heading is one unbroken run of books."""
+    key = natural_key(display_title(filename))
+    if not key or key[0][0] == 0:
+        return "#"
+    first = key[0][2][0]
+    if first < "a":
+        return "#"
+    return first.upper() if first <= "z" else "Other"
+
+
+def clamped_page(last_page):
+    """Page number from the URL, limited to the pages that exist."""
+    return max(1, min(last_page, request.args.get("page", 1, type=int)))
+
+
+@app.template_filter("display_title")
+def display_title(filename):
+    """Filename as shown to users: without its extension."""
+    return os.path.splitext(filename)[0]
+
+
+@app.template_filter("short_date")
+def short_date(timestamp):
+    date = datetime.fromtimestamp(timestamp)
+    return f"{date.day} {date:%b %Y}"
+
+
+@app.template_filter("shorten_middle")
+def shorten_middle(text, length):
+    """Trim the middle of long text, keeping the end ("… Vol 2") readable."""
+    if len(text) <= length:
+        return text
+    tail = (length - 1) * 2 // 5
+    head = length - 1 - tail
+    return f"{text[:head].rstrip()}…{text[-tail:].lstrip()}"
+
+
+class Book(NamedTuple):
+    name: str
+    added: float  # when it was first seen in the library
+    size: int
+
+
+def sorted_books(books, sort_order, opened):
+    """Order books; opened maps the names the user has opened to history."""
+    # Compare titles without the extension, so "Book" sorts before "Book 2".
+    books = sorted(
+        books,
+        key=lambda book: (natural_key(display_title(book.name)), book.name),
+        reverse=sort_order == "name_desc",
+    )
+    # The sorts below are stable, so ties stay in name order.
+    if sort_order in ("newest", "oldest"):
+        books.sort(key=lambda book: book.added, reverse=sort_order == "newest")
+    elif sort_order in ("size_desc", "size_asc"):
+        books.sort(key=lambda book: book.size, reverse=sort_order == "size_desc")
+    elif sort_order == "recent":
+        # Books never opened follow, newest first.
+        books.sort(
+            key=lambda book: (
+                opened[book.name].opened_at if book.name in opened else 0,
+                book.added,
+            ),
+            reverse=True,
+        )
+    return books
+
+
 def safe_redirect(target):
     ref = urlparse(request.host_url)
     test = urlparse(urljoin(request.host_url, target))
     return test.scheme in ("http", "https") and ref.netloc == test.netloc
 
 
+# PyMuPDF doesn't support being used by several threads at once.
+_pymupdf_lock = threading.Lock()
+
+
 def generate_thumbnail(pdf_path, thumbnail_path):
-    doc = pymupdf.open(pdf_path)
-    page = doc[0]
-    pix = page.get_pixmap(matrix=pymupdf.Matrix(0.25, 0.25))
-    pix.save(thumbnail_path, jpg_quality=70)
-    doc.close()
+    with _pymupdf_lock:
+        doc = pymupdf.open(pdf_path)
+        page = doc[0]
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(0.25, 0.25))
+        pix.save(thumbnail_path, jpg_quality=70)
+        doc.close()
 
 
 # ── Directory cache ──────────────────────────────────────────────────────────
@@ -281,22 +510,59 @@ _cache_lock = threading.Lock()
 _cache: dict = {"stamp": 0.0, "pdfs": [], "thumbs": set()}
 
 
-def _scan_library(folder: str) -> tuple[list[tuple[str, float]], set[str]]:
-    """Return ([(name, mtime), ...], {thumb_names}) from a single scandir pass."""
+def _with_added_dates(books: list[Book]) -> list[Book]:
+    """Replace file modification times with the dates the books were first seen,
+    recording any new books. Falls back to the given times if the database fails."""
+    try:
+        with db.engine.begin() as conn:
+            added = dict(conn.execute(db.select(BookAdded.filename, BookAdded.added_at)).all())
+            now = time.time()
+            new = [
+                {"filename": book.name, "added_at": now}
+                for book in books if book.name not in added
+            ]
+            if new:
+                # Another worker may be recording the same books.
+                conn.execute(insert(BookAdded).on_conflict_do_nothing(), new)
+        added.update((row["filename"], row["added_at"]) for row in new)
+    except (SQLAlchemyError, UnicodeEncodeError):
+        app.logger.exception("Could not read or record when books were added")
+        return books
+    return [book._replace(added=added[book.name]) for book in books]
+
+
+def set_added_now(filename):
+    values = {"added_at": time.time()}
+    try:
+        with db.engine.begin() as conn:
+            conn.execute(
+                insert(BookAdded)
+                .values(filename=filename, **values)
+                .on_conflict_do_update(index_elements=["filename"], set_=values)
+            )
+    except SQLAlchemyError:
+        app.logger.exception("Could not record when a book was added")
+
+
+def _scan_library(folder: str) -> tuple[list[Book], set[str]]:
+    """Return ([Book, ...], {thumb_names}) from a single scandir pass."""
     now = time.monotonic()
     with _cache_lock:
         if now - _cache["stamp"] < _CACHE_TTL:
             return _cache["pdfs"], _cache["thumbs"]
-        pdfs: list[tuple[str, float]] = []
+        pdfs: list[Book] = []
         thumbs: set[str] = set()
         with os.scandir(folder) as it:
             for entry in it:
-                if not entry.is_file():
+                # Hidden files include the "._*" companions macOS creates.
+                if entry.name.startswith(".") or not entry.is_file():
                     continue
                 if entry.name.endswith(".pdf"):
-                    pdfs.append((entry.name, entry.stat().st_mtime))
+                    stat = entry.stat()
+                    pdfs.append(Book(entry.name, stat.st_mtime, stat.st_size))
                 elif entry.name.endswith((".jpg", ".png")):
                     thumbs.add(entry.name)
+        pdfs = _with_added_dates(pdfs)
         _cache.update(stamp=now, pdfs=pdfs, thumbs=thumbs)
         return pdfs, thumbs
 
@@ -376,7 +642,9 @@ def _run_thumbnail_job(lock, folder: str, pdfs: list[str], mode: str) -> None:
 
 def _register_failed_login(user):
     """Count a failed attempt and lock the account once the limit is reached."""
-    user.failed_logins = (user.failed_logins or 0) + 1
+    # Added up by the database, so simultaneous attempts all count.
+    user.failed_logins = func.coalesce(User.failed_logins, 0) + 1
+    db.session.flush()
     limit = get_max_failed_logins()
     if limit > 0 and user.failed_logins >= limit:
         user.locked = True
@@ -465,9 +733,11 @@ def _resolve_oidc_user(claims):
         ).all()
         if len(matches) == 1:
             user = matches[0]
+
     # 3. Otherwise create a reader; an admin can promote them later. Do not
     #    adopt an existing local account by username: many providers let users
     #    set their own preferred_username.
+    if user is None:
         if not OIDC_AUTO_CREATE_USERS:
             return None, "There is no account for this user. Ask an admin to create one."
         desired = (username or email or "")[:80]
@@ -560,79 +830,184 @@ def internal_server_error(e):
     )
 
 
-@app.route("/library")
-@login_required
-def index():
-    page = request.args.get("page", 1, type=int)
+def thumbnail_name(filename, thumb_set):
+    for candidate in (f"{filename}.jpg", f"{filename}.png"):
+        if candidate in thumb_set:
+            return candidate
+    return "pdf-file.png"
+
+
+def book_card(book, thumb_set, history=None):
+    return {
+        "file": book.name,
+        "thumbnail": thumbnail_name(book.name, thumb_set),
+        "added": book.added,
+        "size": book.size,
+        "page": history.page if history else None,
+        "pages": history.pages if history else None,
+    }
+
+
+def recent_cards(books, thumb_set, opened):
+    """The "Recently opened" row."""
+    recent = sorted(
+        (book for book in books if book.name in opened),
+        key=lambda book: opened[book.name].opened_at,
+        reverse=True,
+    )[:RECENT_COUNT]
+    return [book_card(book, thumb_set, opened[book.name]) for book in recent]
+
+
+def render_library(query=None):
+    """One page of the library, or of the books matching query."""
     per_page = requested_per_page()
-    sort_order = request.args.get("sort", "newest")
-    upload_folder = app.config["UPLOAD_FOLDER"]
+    sort_order = requested_sort()
+    only_favourites = request.args.get("favourites") == "1"
+    all_books, thumb_set = _scan_library(app.config["UPLOAD_FOLDER"])
+    # ?find=<filename> opens the page that book is on and highlights it.
+    found = request.args.get("find")
+    if found and in_library(found) and not any(book.name == found for book in all_books):
+        # Another worker stored it after this one last scanned the folder.
+        _invalidate_cache()
+        all_books, thumb_set = _scan_library(app.config["UPLOAD_FOLDER"])
+    opened = reading_history()
+    favourites = favourite_names()
 
-    pdf_entries, thumb_set = _scan_library(upload_folder)
-    reverse = sort_order != "oldest"
-    pdf_files = [n for n, _ in sorted(pdf_entries, key=lambda x: x[1], reverse=reverse)]
+    books = all_books
+    if only_favourites:
+        books = [book for book in books if book.name in favourites]
+    if query:
+        books = matching_books(books, query)
+    books = sorted_books(books, sort_order, opened)
 
-    total_files = len(pdf_files)
-    final_page = math.ceil(total_files / per_page) if total_files else 1
+    last_page = max(1, math.ceil(len(books) / per_page))
+    page = clamped_page(last_page)
+    position = next((i for i, book in enumerate(books) if book.name == found), None)
+    if position is not None:
+        page = position // per_page + 1
     start = (page - 1) * per_page
-    pdf_files_slice = pdf_files[start:start + per_page] if start < total_files else []
-    pagination = Pagination(page=page, per_page=per_page, total=total_files)
 
-    files = [
-        {"file": f, "thumbnail": f"{f}.jpg" if f"{f}.jpg" in thumb_set else (f"{f}.png" if f"{f}.png" in thumb_set else "pdf-file.png")}
-        for f in pdf_files_slice
-    ]
+    # Jump bar: where each letter starts, as {letter: (page, first filename)}.
+    letters = {}
+    if sort_order in ("name_asc", "name_desc") and last_page > 1:
+        for i, book in enumerate(books):
+            letters.setdefault(index_letter(book.name), (i // per_page + 1, book.name))
+
+    # None leaves the row out; an empty one can still fill up without a reload.
+    recent = None
+    if not query and not only_favourites and page == 1 and sort_order != "recent":
+        recent = recent_cards(all_books, thumb_set, opened)
 
     return render_template(
         "index.html",
-        files=files,
-        pagination=pagination,
-        last=final_page,
+        files=[book_card(book, thumb_set) for book in books[start:start + per_page]],
+        recent=recent,
+        has_history=bool(opened),
+        favourites=favourites,
+        only_favourites=only_favourites,
+        letters=letters,
+        letter_starts={name: letter for letter, (_, name) in letters.items()},
+        found=found,
+        query=query,
+        pagination=Pagination(page=page, per_page=per_page, total=len(books)),
+        last=last_page,
         sort_order=sort_order,
+        sort_options=SORT_OPTIONS,
         per_page=per_page,
     )
+
+
+@app.route("/library")
+@login_required
+def index():
+    return render_library()
 
 
 @app.route("/search")
 @login_required
 def search():
-    query = request.args.get("query", "").strip()
-    page = request.args.get("page", 1, type=int)
-    per_page = requested_per_page()
-    sort_order = request.args.get("sort", "newest")
-    upload_folder = app.config["UPLOAD_FOLDER"]
+    return render_library(request.args.get("query", "").strip())
 
-    pdf_entries, thumb_set = _scan_library(upload_folder)
-    query_lower = query.lower()
-    reverse = sort_order != "oldest"
-    pdf_files = [
-        n for n, _ in sorted(
-            [(n, m) for n, m in pdf_entries if query_lower in n.lower()],
-            key=lambda x: x[1],
-            reverse=reverse,
-        )
-    ]
 
-    total_files = len(pdf_files)
-    final_page = math.ceil(total_files / per_page) if total_files else 1
-    start = (page - 1) * per_page
-    pdf_files_slice = pdf_files[start:start + per_page] if start < total_files else []
-    pagination = Pagination(page=page, per_page=per_page, total=total_files)
-
-    files = [
-        {"file": f, "thumbnail": f"{f}.jpg" if f"{f}.jpg" in thumb_set else (f"{f}.png" if f"{f}.png" in thumb_set else "pdf-file.png")}
-        for f in pdf_files_slice
-    ]
-
-    return render_template(
-        "index.html",
-        files=files,
-        query=query,
-        pagination=pagination,
-        last=final_page,
-        sort_order=sort_order,
-        per_page=per_page,
+@app.route("/preferences/sort", methods=["POST"])
+@login_required
+def save_sort():
+    """Remember the sort order for this account, on all its devices."""
+    choice = request.form.get("sort")
+    if choice not in {value for value, _ in SORT_OPTIONS}:
+        return jsonify({"error": "Invalid sort order"}), 400
+    db.session.execute(
+        insert(UserPreference)
+        .values(user_id=current_user.id, sort=choice)
+        .on_conflict_do_update(index_elements=["user_id"], set_={"sort": choice})
     )
+    db.session.commit()
+    return "", 204
+
+
+@app.route("/recent")
+@login_required
+def recent_row():
+    """The "Recently opened" row on its own, to refresh it in an open page."""
+    books, thumb_set = _scan_library(app.config["UPLOAD_FOLDER"])
+    return render_template("_recent.html", recent=recent_cards(books, thumb_set, reading_history()))
+
+
+@app.route("/history/remove", methods=["POST"])
+@login_required
+def remove_history():
+    """Forget one book the current user opened, or all of them (all=1)."""
+    history = ReadingHistory.query.filter_by(user_id=current_user.id)
+    if request.form.get("all") != "1":
+        history = history.filter_by(filename=request.form.get("filename", ""))
+    history.delete()
+    db.session.commit()
+    return recent_row()
+
+
+@app.route("/favourites", methods=["POST"])
+@login_required
+def set_favourite():
+    filename = request.form.get("filename", "")
+    if not in_library(filename):
+        return jsonify({"error": "Book not found"}), 404
+    if request.form.get("on") == "1":
+        db.session.execute(
+            insert(Favourite)
+            .values(user_id=current_user.id, filename=filename)
+            .on_conflict_do_nothing()
+        )
+    else:
+        Favourite.query.filter_by(user_id=current_user.id, filename=filename).delete()
+    db.session.commit()
+    return "", 204
+
+
+@app.route("/read/<filename>")
+@login_required
+def read_book(filename):
+    """The built-in reader, opened at the page the user was last on."""
+    if not in_library(filename):
+        abort(404)
+    record_opened(filename)
+    history = db.session.get(ReadingHistory, (current_user.id, filename))
+    return render_template(
+        "reader.html", filename=filename, start_page=(history and history.page) or 1
+    )
+
+
+@app.route("/progress", methods=["POST"])
+@login_required
+def save_progress():
+    filename = request.form.get("filename", "")
+    page = request.form.get("page", type=int)
+    pages = request.form.get("pages", type=int)
+    if not in_library(filename):
+        return jsonify({"error": "Book not found"}), 404
+    if not (page and pages and 1 <= page <= pages <= 1_000_000):
+        return jsonify({"error": "Invalid page"}), 400
+    record_opened(filename, page, pages)
+    return "", 204
 
 
 @app.route("/upload", methods=["POST"])
@@ -672,9 +1047,10 @@ def upload_file():
                 staged_epub = os.path.join(staging, "upload.epub")
                 file.save(staged_epub)
                 try:
-                    doc = pymupdf.open(staged_epub)
-                    pdf_bytes = doc.convert_to_pdf()
-                    doc.close()
+                    with _pymupdf_lock:
+                        doc = pymupdf.open(staged_epub)
+                        pdf_bytes = doc.convert_to_pdf()
+                        doc.close()
                     with open(staged_pdf, "wb") as f:
                         f.write(pdf_bytes)
                 except Exception:
@@ -697,6 +1073,7 @@ def upload_file():
                     return render_template("error.html", error_message=error_message)
                 os.replace(staged_pdf, final_path)
                 remove_thumbnails(final_name)
+                set_added_now(final_name)
                 _invalidate_cache()
                 error_message = (
                     "Could not generate thumbnail. The PDF may be malformed. "
@@ -708,7 +1085,16 @@ def upload_file():
             # Drop any .png left by the file this replaced; the .jpg is overwritten.
             remove_thumbnails(final_name)
             os.replace(staged_thumb, final_path + ".jpg")
+            set_added_now(final_name)
             _invalidate_cache()
+            # The new file may be on another page, depending on the sort order.
+            verb = "Replaced" if replacing else "Uploaded"
+            message = Markup('{} “{}”. <a href="{}">Show</a>').format(
+                verb,
+                shorten_middle(display_title(final_name), 60),
+                url_for("index", find=final_name),
+            )
+            flash(message, "toast")
             return redirect(url_for("index"))
         finally:
             shutil.rmtree(staging, ignore_errors=True)
@@ -734,6 +1120,8 @@ def upload_check():
 @app.route("/library/<filename>")
 @login_required
 def uploaded_file(filename):
+    # Openings are recorded by read_book(): viewers keep requesting parts of a
+    # book while it is open, which would bring back history the user cleared.
     return send_from_directory(app.config["UPLOAD_FOLDER"], filename)
 
 
@@ -750,6 +1138,15 @@ def delete_file():
         os.remove(file_path)
         remove_thumbnails(filename)
         _invalidate_cache()
+        # The book is gone either way, so a database error here isn't the user's
+        # problem: leftover rows are ignored.
+        try:
+            for table in (ReadingHistory, Favourite, BookAdded):
+                table.query.filter_by(filename=filename).delete()
+            db.session.commit()
+        except SQLAlchemyError:
+            db.session.rollback()
+            app.logger.exception("Could not remove records of a deleted book")
         flash("File deleted.", "toast")
     else:
         flash("File not found.", "error")
@@ -838,6 +1235,10 @@ def delete_user():
     user_id = request.form["user_id"]
     user = db.session.get(User, user_id)
     if user:
+        # SQLite can reuse the ID, so don't leave these for the next account.
+        ReadingHistory.query.filter_by(user_id=user.id).delete()
+        UserPreference.query.filter_by(user_id=user.id).delete()
+        Favourite.query.filter_by(user_id=user.id).delete()
         db.session.delete(user)
         db.session.commit()
         flash("User deleted successfully.", "success")
@@ -866,6 +1267,31 @@ def update_user_role():
     return redirect(url_for("admin"))
 
 
+@app.route("/update_user_email", methods=["POST"])
+@login_required
+def update_user_email():
+    """Set or clear a user's email, which is what links SSO sign-ins to them."""
+    if current_user.role != "admin":
+        flash("Unauthorized access!", "danger")
+        return redirect(url_for("index"))
+
+    user = db.session.get(User, request.form.get("user_id", type=int))
+    email = request.form.get("email", "").strip().lower() or None
+    if not user:
+        flash("User not found.", "error")
+    elif user.oidc_sub:
+        flash(f"{user.username}'s email comes from {OIDC_PROVIDER_NAME}.", "danger")
+    elif email and (len(email) > 255 or not re.fullmatch(r"[^@\s]+@[^@\s]+", email)):
+        flash("Enter a valid email address.", "danger")
+    elif email and User.query.filter(func.lower(User.email) == email, User.id != user.id).first():
+        flash("Email already in use.", "danger")
+    else:
+        user.email = email
+        db.session.commit()
+        flash(f"Email {'updated' if email else 'removed'} for {user.username}.", "success")
+    return redirect(url_for("admin"))
+
+
 @app.route("/admin/thumbnails", methods=["POST"])
 @login_required
 def start_thumbnail_job():
@@ -882,7 +1308,7 @@ def start_thumbnail_job():
 
     folder = app.config["UPLOAD_FOLDER"]
     with os.scandir(folder) as it:
-        names = {e.name for e in it if e.is_file()}
+        names = {e.name for e in it if e.is_file() and not e.name.startswith(".")}
     pdfs = sorted(n for n in names if n.endswith(".pdf"))
     if mode == "missing":
         pdfs = [n for n in pdfs if f"{n}.jpg" not in names and f"{n}.png" not in names]
@@ -944,6 +1370,8 @@ def init_db():
         with app.app_context():
             db.create_all()
             _migrate_user_table()
+            _migrate_history_table()
+            _seed_added_dates()
 
 
 def _migrate_user_table():
@@ -962,6 +1390,37 @@ def _migrate_user_table():
             conn.execute(text('ALTER TABLE "user" ADD COLUMN failed_logins INTEGER NOT NULL DEFAULT 0'))
         if "locked" not in existing:
             conn.execute(text('ALTER TABLE "user" ADD COLUMN locked BOOLEAN NOT NULL DEFAULT 0'))
+        if "session_token" not in existing:
+            conn.execute(text('ALTER TABLE "user" ADD COLUMN session_token VARCHAR(64)'))
+        conn.execute(text(
+            'UPDATE "user" SET session_token = lower(hex(randomblob(16))) WHERE session_token IS NULL'
+        ))
+
+
+def _migrate_history_table():
+    existing = {c["name"] for c in inspect(db.engine).get_columns("reading_history")}
+    with db.engine.begin() as conn:
+        for column in ("page", "pages"):
+            if column not in existing:
+                conn.execute(text(f"ALTER TABLE reading_history ADD COLUMN {column} INTEGER"))
+
+
+def _seed_added_dates():
+    """Once per database: date the books already in the library by their file
+    modification time, so they don't all look like they were added today."""
+    if db.session.get(Setting, "added_dates_seeded"):
+        return
+    try:
+        with os.scandir(app.config["UPLOAD_FOLDER"]) as it:
+            for entry in it:
+                if in_library(entry.name) and entry.name.isprintable():
+                    db.session.merge(
+                        BookAdded(filename=entry.name, added_at=entry.stat().st_mtime)
+                    )
+    except FileNotFoundError:
+        pass  # no library folder yet
+    db.session.add(Setting(key="added_dates_seeded", value="1"))
+    db.session.commit()
 
 
 _check_default_credentials()

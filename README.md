@@ -25,7 +25,7 @@ browser-based access, allowing for quick viewing and on-the-go reading on any de
 ## What Docker PDF Server is not
 
 - This server is not designed to be a comprehensive document organizer like Paperless-ngx.
-- It lacks a database or any form of grouping/bookmarking system and relies solely on file system, potentially limiting
+- It has no grouping beyond per-user favourites, and lists books straight from the file system, potentially limiting
   scalability if you want to have anything over a few 1000 files.
 - Session-based authentication is implemented, with optional [OIDC single sign-on](#single-sign-on-oidc). It is advisable not to expose the server publicly without additional
   security. I use this with Authentik running on my reverse-proxy.
@@ -50,6 +50,20 @@ docker run -e DOCKER_PDF_SERVER_USER=<your-username> \
 You can then access the app by going to `http://localhost:3040`
 
 > Note: Starting the container without setting the env vars will start it with the default key, username and password
+
+### Browsing the Library
+
+- **Sort** by date added, name, size, or when you last opened a book. Your choice is saved to your account. Name sorting
+  ignores a leading "The", "A" or "An".
+- **A–Z bar**: jump to a letter when sorting a multi-page library by name.
+- **Search** ignores case, accents, and the difference between spaces, underscores and dashes.
+- **Favourites**: star books, then filter to just those.
+- **Built-in reader**: books open at the page you were last on. To print or download, use the last toolbar button to open
+  the browser's own viewer (pages aren't tracked there).
+- **Recently opened**: your latest books and pages. Removing a book or clearing the history also forgets your page.
+
+Favourites, history and pages are saved per account. **Date added** is when the server first saw a book or it was last
+uploaded; books from before this version use the file's modification time.
 
 ### User Management
 
@@ -87,15 +101,13 @@ When someone signs in through SSO, they are matched to an account in this order:
 
 1. **Already linked**: the account previously linked to that SSO identity (the provider's `sub` claim).
 2. **Matching email**: an unlinked account with the same email address. Only used when the provider says the email is verified (`email_verified`).
-3. **Matching username**: an unlinked account with the same username.
-4. **New account**: if `OIDC_AUTO_CREATE_USERS` is `true`, a new Reader account. Otherwise sign-in is refused.
+3. **New account**: if `OIDC_AUTO_CREATE_USERS` is `true`, a new Reader account. Otherwise sign-in is refused.
 
-A matched account is linked to the SSO identity and keeps its role and password. Email and display name are refreshed
-from the provider on every SSO sign-in. To give an existing user SSO access, set their email in the **Add User** form, or
-make sure their username matches the one at your provider. The env-var admin account is never linked to SSO.
+Accounts are never matched by username, since many providers let users pick their own. If the username is already taken by
+a local account, sign-in is refused.
 
-> **Security note:** username matching trusts your provider's usernames. Only use a provider where users can't pick a
-> username that belongs to someone else here, such as a self-hosted provider where you create the accounts.
+A matched account keeps its role and password. Email and display name are refreshed on every SSO sign-in. To let a local
+user sign in with SSO, set their email on the admin page. The env-var admin account is never linked to SSO.
 
 ### Building and Running Locally for Development
 

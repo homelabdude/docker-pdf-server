@@ -1,14 +1,27 @@
 # Ignore virtual environments
 venv/
+.venv/
+env/
 
 # Ignore library
 library/
 
-# Ignore environment variables
-env/
+# Ignore environment variables and secrets
+.env
+.env.*
+!.env.example
 
-# Ignore JetBrains IDE specific files
+# Ignore IDE specific files
 .idea/
+.vscode/
+
+# Ignore user data (accounts, secret key)
 instance/
 # Ignore macOS .DS_Store files
 .DS_Store
+
+# Ignore Python bytecode
+__pycache__/
+
+# Ignore Node packages (package.json is only for releases)
+node_modules/

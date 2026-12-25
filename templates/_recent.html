@@ -1,0 +1,26 @@
+{% if recent %}
+<section class="recent" aria-labelledby="recentHeading">
+  <div class="recent-head">
+    <h2 id="recentHeading">Recently opened</h2>
+    <button type="button" class="link-btn" data-clear-history>Clear history</button>
+  </div>
+  <div class="recent-row">
+    {% for file in recent %}
+    <div class="recent-item">
+      <a href="{{ url_for('read_book', filename=file.file) }}" target="_blank" title="{{ file.file | display_title }}">
+        <img src="{{ url_for('uploaded_file', filename=file.thumbnail) }}" alt=""
+          onerror="this.onerror=null;this.src='{{ url_for('static', filename='pdf-file.png') }}';" />
+        <span>
+          {{ file.file | display_title | shorten_middle(40) }}
+          {% if file.page and file.pages %}<small>Page {{ file.page }} of {{ file.pages }}</small>{% endif %}
+        </span>
+      </a>
+      <button type="button" class="recent-remove" data-remove-history="{{ file.file }}"
+        title="Remove from history" aria-label="Remove {{ file.file | display_title }} from history">
+        <i class="fa-solid fa-xmark"></i>
+      </button>
+    </div>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}

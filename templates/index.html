@@ -9,6 +9,11 @@
 
 {% block content %}
 
+  {% set ep = 'search' if query else 'index' %}
+  {# Carried by every link that stays in the current view. #}
+  {% set view = {'sort': sort_order, 'query': query or none, 'per_page': per_page,
+                 'favourites': 1 if only_favourites else none} %}
+
   <div class="toolbar">
 
     {% if current_user.role in ["admin", "maintainer"] %}
@@ -34,27 +39,57 @@
       </div>
       <button class="btn-search" type="submit">Search</button>
       {% if query %}
-      <a href="/" class="btn-reset"><i class="fa-solid fa-xmark"></i> Clear</a>
+      <a href="{{ url_for('index', favourites=view.favourites) }}" class="btn-reset"><i class="fa-solid fa-xmark"></i> Clear</a>
       {% endif %}
-      <select id="sort" name="sort" class="sort-select" onchange="this.form.submit()">
-        <option value="newest" {% if sort_order == 'newest' %}selected{% endif %}>Newest first</option>
-        <option value="oldest" {% if sort_order == 'oldest' %}selected{% endif %}>Oldest first</option>
+      <select id="sort" name="sort" class="sort-select" aria-label="Sort order" onchange="onSortChanged(this)">
+        {% for value, label in sort_options %}
+        <option value="{{ value }}" {% if value == sort_order %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
       </select>
       <input type="hidden" name="per_page" value="{{ per_page }}" />
+      {% if only_favourites %}<input type="hidden" name="favourites" value="1" />{% endif %}
     </form>
+    <a class="btn-reset btn-favourites{% if only_favourites %} active{% endif %}"
+      href="{{ url_for(ep, sort=sort_order, query=view.query, per_page=per_page, favourites=none if only_favourites else 1) }}"
+      {% if only_favourites %}aria-current="true"{% endif %}><i class="fa-solid fa-star"></i> Favourites</a>
+    {% if sort_order == 'recent' and has_history %}
+    <button type="button" class="link-btn" data-clear-history>Clear history</button>
+    {% endif %}
 
   </div>
+
+  {% if recent is not none %}
+  <div id="recent">{% include '_recent.html' %}</div>
+  {% endif %}
+
+  {% if letters %}
+  <nav class="letter-bar" aria-label="Jump to letter">
+    {% for letter in ['#'] + 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' | list + ['Other'] %}
+    {% if letter in letters %}
+    <a href="{{ url_for(ep, page=letters[letter][0], _anchor='letter-' ~ ('0' if letter == '#' else letter), **view) }}">{{ letter }}</a>
+    {% elif letter | length == 1 and letter != '#' %}
+    <span aria-hidden="true">{{ letter }}</span>
+    {% endif %}
+    {% endfor %}
+  </nav>
+  {% endif %}
 
   {% if files %}
   <div class="pdf-grid" id="pdfList">
     {% for file in files %}
-    <div class="pdf-card">
-      <a href="/library/{{ file.file }}" target="_blank" class="card-img-link">
+    {% set starts = letter_starts.get(file.file) %}
+    <div class="pdf-card{% if file.file == found %} found{% endif %}"{% if starts %} id="letter-{{ '0' if starts == '#' else starts }}"{% endif %}>
+      <a href="{{ url_for('read_book', filename=file.file) }}" target="_blank" class="card-img-link">
         <div class="thumb-wrap">
-          <img src="/library/{{ file.thumbnail }}" alt="{{ file.file }}"
+          <img src="{{ url_for('uploaded_file', filename=file.thumbnail) }}" alt="{{ file.file }}" loading="lazy"
             onerror="this.onerror=null;this.src='/static/pdf-file.png';this.classList.add('fallback-icon');" />
         </div>
       </a>
+      {% set starred = file.file in favourites %}
+      <button type="button" class="btn-star" data-favourite="{{ file.file }}" aria-pressed="{{ 'true' if starred else 'false' }}"
+        title="Favourite" aria-label="Favourite {{ file.file | display_title }}">
+        <i class="fa-solid fa-star"></i>
+      </button>
       {% if current_user.role in ["admin", "maintainer"] %}
       <form action="{{ url_for('delete_file') }}" method="post">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
@@ -65,10 +100,14 @@
       </form>
       {% endif %}
       <div class="card-footer">
-        <a href="/library/{{ file.file }}" target="_blank" class="pdf-name"
-          title="{{ file.file | replace('.pdf','') }}">
-          {{ file.file | replace(".pdf","") | truncate(22, true, '…') }}
+        <a href="{{ url_for('read_book', filename=file.file) }}" target="_blank" class="pdf-name"
+          title="{{ file.file | display_title }}">
+          {{ file.file | display_title | shorten_middle(32) }}
         </a>
+        <span class="pdf-meta">
+          <span title="Date added">{{ file.added | short_date }}</span>
+          {% if sort_order in ('size_desc', 'size_asc') %}<span>{{ file.size | filesizeformat }}</span>{% endif %}
+        </span>
       </div>
     </div>
     {% endfor %}
@@ -76,26 +115,30 @@
   {% else %}
   <div class="empty-state">
     <i class="fa-regular fa-folder-open"></i>
-    <p>No PDFs found{% if query %} for "{{ query }}"{% endif %}.</p>
+    {% if only_favourites and not query %}
+    <p>No favourites yet. Use the star on a book to add it.</p>
+    {% else %}
+    <p>No {{ 'favourites' if only_favourites else 'PDFs' }} found{% if query %} for "{{ query }}"{% endif %}.</p>
+    {% endif %}
   </div>
   {% endif %}
 
-  {% set ep = 'search' if query else 'index' %}
   {% if pagination.has_prev or pagination.has_next %}
   <nav class="pager" aria-label="Page navigation">
     {% if pagination.has_prev %}
-    <a class="page-btn" href="{{ url_for(ep, page=1, sort=sort_order, query=query, per_page=per_page) }}">
+    <a class="page-btn" href="{{ url_for(ep, page=1, **view) }}">
       <i class="fa-solid fa-angles-left"></i> First
     </a>
-    <a class="page-btn" href="{{ url_for(ep, page=pagination.page-1, sort=sort_order, query=query, per_page=per_page) }}">
+    <a class="page-btn" href="{{ url_for(ep, page=pagination.page-1, **view) }}">
       <i class="fa-solid fa-angle-left"></i> Prev
     </a>
     {% endif %}
+    <span class="page-info">Page {{ pagination.page }} of {{ last }}</span>
     {% if pagination.has_next %}
-    <a class="page-btn" href="{{ url_for(ep, page=pagination.page+1, sort=sort_order, query=query, per_page=per_page) }}">
+    <a class="page-btn" href="{{ url_for(ep, page=pagination.page+1, **view) }}">
       Next <i class="fa-solid fa-angle-right"></i>
     </a>
-    <a class="page-btn" href="{{ url_for(ep, page=last, sort=sort_order, query=query, per_page=per_page) }}">
+    <a class="page-btn" href="{{ url_for(ep, page=last, **view) }}">
       Last <i class="fa-solid fa-angles-right"></i>
     </a>
     {% endif %}
@@ -134,6 +177,75 @@
   window.addEventListener('resize', function () {
     clearTimeout(_resizeTimer);
     _resizeTimer = setTimeout(syncPerPage, 600);
+  });
+
+  /* ── Sort ── */
+  function onSortChanged(select) {
+    /* Saved to the account; the server uses it when the URL has no sort. If
+       saving fails, still show the order that was picked. */
+    var submit = function () { select.form.submit(); };
+    fetch({{ url_for('save_sort') | tojson }}, {
+      method: 'POST',
+      body: new URLSearchParams({ sort: select.value, csrf_token: {{ csrf_token() | tojson }} })
+    }).then(submit, submit);
+  }
+
+  /* ── History and favourites ── */
+  var recentBox = document.getElementById('recent'); /* only on the first page */
+
+  function post(url, fields) {
+    fields.csrf_token = {{ csrf_token() | tojson }};
+    return fetch(url, { method: 'POST', body: new URLSearchParams(fields) }).then(checked);
+  }
+  /* A signed-out session answers with a redirect to the login page. */
+  function checked(response) {
+    if (!response.ok || response.redirected) throw new Error('Request failed');
+    return response;
+  }
+  function showRecent(response) {
+    return response.text().then(function (html) {
+      if (recentBox) recentBox.innerHTML = html;
+      else window.location.reload();
+    });
+  }
+  function reloadOnError() { window.location.reload(); }
+
+  document.addEventListener('click', function (event) {
+    var button = event.target.closest('button');
+    if (!button) return;
+    if (button.dataset.favourite !== undefined) {
+      var on = button.getAttribute('aria-pressed') !== 'true';
+      button.setAttribute('aria-pressed', on);
+      post({{ url_for('set_favourite') | tojson }}, { filename: button.dataset.favourite, on: on ? '1' : '0' })
+        .catch(reloadOnError);
+    } else if (button.dataset.removeHistory !== undefined) {
+      post({{ url_for('remove_history') | tojson }}, { filename: button.dataset.removeHistory })
+        .then(showRecent).catch(reloadOnError);
+    } else if (button.dataset.clearHistory !== undefined) {
+      showConfirm('Clear your reading history? This also forgets the page you were on in each book.', function () {
+        post({{ url_for('remove_history') | tojson }}, { all: '1' }).then(showRecent).catch(reloadOnError);
+      }, 'Clear', true);
+    }
+  });
+
+  /* Books open in another tab; catch up on return. The short wait lets the
+     reader finish saving its page. */
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden || !recentBox) return;
+    setTimeout(function () {
+      fetch({{ url_for('recent_row') | tojson }}).then(checked).then(showRecent).catch(function () {});
+    }, 300);
+  });
+
+  /* Bring the book from "Show" (?find=) into view. */
+  var foundCard = document.querySelector('.pdf-card.found');
+  if (foundCard) foundCard.scrollIntoView({ block: 'center' });
+
+  /* After Back, browsers may restore the last picked option over an older list;
+     go back to the order this page was rendered with. */
+  window.addEventListener('pageshow', function () {
+    var options = document.getElementById('sort').options;
+    for (var i = 0; i < options.length; i++) options[i].selected = options[i].defaultSelected;
   });
 
   /* ── Upload ── */
