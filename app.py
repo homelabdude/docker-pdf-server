@@ -1,19 +1,23 @@
 import fcntl
+import hashlib
+import hmac
 import json
 import os
 import math
 import re
 import secrets
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 import threading
 import unicodedata
+from contextlib import contextmanager
 from datetime import datetime
 from typing import NamedTuple
 from urllib.parse import urlparse, urljoin
 
-import pymupdf  # formerly imported as "fitz"
 from authlib.integrations.flask_client import OAuth
 from flask import (
     Flask,
@@ -38,6 +42,7 @@ from flask_login import (
 from flask_sqlalchemy import SQLAlchemy
 from flask_wtf import FlaskForm
 from flask_wtf.csrf import CSRFProtect
+from itsdangerous import BadSignature, URLSafeTimedSerializer
 from markupsafe import Markup
 from sqlalchemy import func, inspect, text
 from sqlalchemy.dialects.sqlite import insert
@@ -69,12 +74,44 @@ RECENT_COUNT = 6
 HISTORY_TIMEOUT_MS = 500
 # Failed logins before a DB user is locked; 0 disables lockout. Admin-editable.
 LOGIN_LOCKOUT_DEFAULT = 5
+# The built-in admin is never locked, so guesses at its password are slowed down
+# instead: failures allowed per window (seconds), for one client address and for
+# one direct connection. The second limit covers forged X-Forwarded-For headers.
+ADMIN_LOGIN_WINDOW = 300
+ADMIN_LOGIN_CLIENT_LIMIT = 10
+ADMIN_LOGIN_PEER_LIMIT = 100
+# A browser the built-in admin has signed in on gets this cookie. Its failures are
+# counted on their own, so other people's guesses can't keep the admin out of it.
+ADMIN_DEVICE_COOKIE = "admin_device"
+ADMIN_DEVICE_MAX_AGE = 365 * 24 * 3600
+# Longest file name most file systems allow, in bytes.
+MAX_NAME_BYTES = 255
 
-# Reject uploads larger than this (MB). Override with DOCKER_PDF_SERVER_MAX_UPLOAD_MB.
-try:
-    MAX_UPLOAD_MB = max(1, int(os.environ.get("DOCKER_PDF_SERVER_MAX_UPLOAD_MB", "512")))
-except ValueError:
-    MAX_UPLOAD_MB = 512
+# Largest request body, except for uploads by users who may upload.
+MAX_REQUEST_BYTES = 1024 * 1024
+# Folders in the library where uploads are prepared, and the age (seconds) at
+# which one must be left over from a crash.
+STAGING_PREFIX = ".upload-"
+STAGING_MAX_AGE = 24 * 3600
+
+
+def _env_int(name, default):
+    """A whole number of at least 1 from the environment."""
+    try:
+        return max(1, int(os.environ.get(name, default)))
+    except ValueError:
+        return default
+
+
+# Reject uploads larger than this (MB).
+MAX_UPLOAD_MB = _env_int("DOCKER_PDF_SERVER_MAX_UPLOAD_MB", 512)
+# Give up on converting an EPUB after this long (seconds).
+EPUB_TIMEOUT = _env_int("DOCKER_PDF_SERVER_EPUB_TIMEOUT", 600)
+# How long an upload waits for another EPUB's conversion before it is refused
+# (seconds). Waiting uploads use up connections other requests need.
+EPUB_QUEUE_TIMEOUT = 10
+# Give up on rendering a thumbnail after this long (seconds).
+THUMBNAIL_TIMEOUT = 30
 
 
 def _env_bool(name, default=False):
@@ -157,6 +194,21 @@ app.config["SESSION_COOKIE_SECURE"] = _env_bool("SESSION_COOKIE_SECURE")
 # Tokens last as long as the session, so a library tab left open still works.
 app.config["WTF_CSRF_TIME_LIMIT"] = None
 
+
+@app.before_request
+def limit_request_size():
+    """Only accept large bodies from users who may upload.
+
+    Must be registered before CSRFProtect, which reads the whole body."""
+    if request.endpoint == "upload_file":
+        if not current_user.is_authenticated:
+            return redirect(url_for("login"))
+        if current_user.role in ["admin", "maintainer"]:
+            return None  # MAX_CONTENT_LENGTH applies
+    request.max_content_length = MAX_REQUEST_BYTES
+    return None
+
+
 csrf = CSRFProtect(app)
 db = SQLAlchemy(app)
 login_manager = LoginManager(app)
@@ -185,7 +237,13 @@ class EnvAdminUser(UserMixin):
     role = "admin"
 
     def get_id(self):
-        return "0"
+        # Tied to the credentials, so changing them ends existing sessions.
+        digest = hmac.new(
+            app.config["SECRET_KEY"].encode(),
+            json.dumps([APP_USER, APP_PASSWORD]).encode(),
+            hashlib.sha256,
+        ).hexdigest()
+        return f"0:{digest}"
 
 
 class User(UserMixin, db.Model):
@@ -278,8 +336,10 @@ class UserForm(FlaskForm):
 
 @login_manager.user_loader
 def load_user(user_id):
-    if user_id == "0":
-        return EnvAdminUser()
+    if user_id.startswith("0:"):
+        admin_user = EnvAdminUser()
+        valid = secrets.compare_digest(user_id.encode(), admin_user.get_id().encode())
+        return admin_user if valid else None
     row_id, _, token = user_id.partition(":")
     if not (row_id.isdecimal() and token):
         return None  # session from before tokens were added
@@ -304,10 +364,30 @@ def safe_name(filename):
     )
 
 
+def is_pdf(filename):
+    return filename.lower().endswith(".pdf")
+
+
 def library_name(filename):
-    """Name an upload is stored under: always a lowercase .pdf, which is what the
-    library scan lists. EPUBs land as their converted PDF."""
+    """Name an upload is stored under: always with a lowercase .pdf. EPUBs land
+    as their converted PDF."""
     return filename.rsplit(".", 1)[0] + ".pdf"
+
+
+def upload_target(filename):
+    """Name an upload is stored under. A book that differs only in the case of
+    its extension, such as "Book.PDF", is replaced under the name it has."""
+    name = library_name(filename)
+    same_title = [
+        other for other in os.listdir(app.config["UPLOAD_FOLDER"])
+        if is_pdf(other) and display_title(other) == display_title(name)
+    ]
+    return name if name in same_title or not same_title else min(same_title)
+
+
+def is_thumbnail(filename):
+    """True if filename is what a book's thumbnail would be called."""
+    return safe_name(filename) and filename.endswith((".jpg", ".png")) and is_pdf(filename[:-4])
 
 
 def remove_thumbnails(filename):
@@ -374,9 +454,19 @@ def in_library(filename):
     """True if filename is a book in the library folder."""
     return (
         safe_name(filename)
-        and filename.endswith(".pdf")
+        and is_pdf(filename)
         and os.path.isfile(os.path.join(app.config["UPLOAD_FOLDER"], filename))
     )
+
+
+def forget_pages(filename):
+    """Drop everyone's saved page in a book whose content was replaced."""
+    try:
+        ReadingHistory.query.filter_by(filename=filename).update({"page": None, "pages": None})
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        app.logger.exception("Could not reset the saved pages of a replaced book")
 
 
 def fold(text):
@@ -486,22 +576,77 @@ def sorted_books(books, sort_order, opened):
 
 
 def safe_redirect(target):
+    """True if target is a path on this site, such as "/library?page=2"."""
+    # Browsers read "//host", "/\host" and "/<tab>/host" as links to another site.
+    if not target.startswith("/") or target.startswith("//"):
+        return False
+    if "\\" in target or any(ord(c) < 32 for c in target):
+        return False
     ref = urlparse(request.host_url)
     test = urlparse(urljoin(request.host_url, target))
     return test.scheme in ("http", "https") and ref.netloc == test.netloc
 
 
-# PyMuPDF doesn't support being used by several threads at once.
-_pymupdf_lock = threading.Lock()
+class PasswordProtected(Exception):
+    """The PDF can't be opened without its password."""
+
+
+class ConverterBusy(Exception):
+    """Another EPUB is still being converted."""
+
+
+_thumbnail_lock = threading.Lock()  # one at a time, to limit memory use
 
 
 def generate_thumbnail(pdf_path, thumbnail_path):
-    with _pymupdf_lock:
-        doc = pymupdf.open(pdf_path)
-        page = doc[0]
-        pix = page.get_pixmap(matrix=pymupdf.Matrix(0.25, 0.25))
-        pix.save(thumbnail_path, jpg_quality=70)
-        doc.close()
+    """Render in a separate process, so a bad PDF can't freeze or crash the app.
+    Raises PasswordProtected, or subprocess.SubprocessError if it fails or takes
+    too long."""
+    script = os.path.join(app.root_path, "pdf_thumbnail.py")
+    with _thumbnail_lock:
+        result = subprocess.run(
+            [sys.executable, script, os.path.abspath(pdf_path),
+             os.path.abspath(thumbnail_path), str(THUMBNAIL_TIMEOUT)],
+            timeout=THUMBNAIL_TIMEOUT, stdin=subprocess.DEVNULL,
+        )
+    if result.returncode == 3:  # NEEDS_PASSWORD in pdf_thumbnail.py
+        raise PasswordProtected
+    result.check_returncode()
+
+
+_epub_lock = threading.Lock()  # one conversion at a time, they are heavy
+
+
+def convert_epub(epub_path, pdf_path):
+    """Convert in a separate process, so the app keeps responding meanwhile.
+    Raises ConverterBusy if another conversion doesn't finish soon, or
+    subprocess.SubprocessError if this one fails or takes too long."""
+    script = os.path.join(app.root_path, "epub_to_pdf.py")
+    if not _epub_lock.acquire(timeout=EPUB_QUEUE_TIMEOUT):
+        raise ConverterBusy
+    try:
+        subprocess.run(
+            [sys.executable, script, os.path.abspath(epub_path), os.path.abspath(pdf_path),
+             str(EPUB_TIMEOUT)],
+            check=True, timeout=EPUB_TIMEOUT, stdin=subprocess.DEVNULL,
+        )
+    finally:
+        _epub_lock.release()
+
+
+def remove_stale_staging():
+    """Delete upload folders left behind when the app was killed mid-upload."""
+    try:
+        with os.scandir(app.config["UPLOAD_FOLDER"]) as it:
+            for entry in it:
+                if (
+                    entry.name.startswith(STAGING_PREFIX)
+                    and entry.is_dir(follow_symlinks=False)
+                    and time.time() - entry.stat().st_mtime > STAGING_MAX_AGE
+                ):
+                    shutil.rmtree(entry.path, ignore_errors=True)
+    except OSError:
+        app.logger.exception("Could not clean up old upload folders")
 
 
 # ── Directory cache ──────────────────────────────────────────────────────────
@@ -544,6 +689,21 @@ def set_added_now(filename):
         app.logger.exception("Could not record when a book was added")
 
 
+_unreadable_names: set[str] = set()  # already warned about
+
+
+def _has_readable_name(name: str) -> bool:
+    """False for names that aren't valid UTF-8, which can't be put in a link."""
+    try:
+        name.encode()
+        return True
+    except UnicodeEncodeError:
+        if name not in _unreadable_names:
+            _unreadable_names.add(name)
+            app.logger.warning("Skipping a file whose name is not valid UTF-8: %a", name)
+        return False
+
+
 def _scan_library(folder: str) -> tuple[list[Book], set[str]]:
     """Return ([Book, ...], {thumb_names}) from a single scandir pass."""
     now = time.monotonic()
@@ -557,7 +717,9 @@ def _scan_library(folder: str) -> tuple[list[Book], set[str]]:
                 # Hidden files include the "._*" companions macOS creates.
                 if entry.name.startswith(".") or not entry.is_file():
                     continue
-                if entry.name.endswith(".pdf"):
+                if not _has_readable_name(entry.name):
+                    continue
+                if is_pdf(entry.name):
                     stat = entry.stat()
                     pdfs.append(Book(entry.name, stat.st_mtime, stat.st_size))
                 elif entry.name.endswith((".jpg", ".png")):
@@ -585,9 +747,19 @@ _THUMB_IDLE = {
 }
 
 
-def _try_lock_thumbnail_job():
-    """Return an open, exclusively-locked file object, or None if a job holds it."""
+@contextmanager
+def _thumbnail_lock_check():
+    """Hold this while testing the job lock. Testing takes the lock for a moment,
+    which another request would otherwise mistake for a running job."""
     os.makedirs(app.instance_path, exist_ok=True)
+    with open(_THUMB_LOCK_PATH + ".check", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def _try_lock_thumbnail_job():
+    """Return an open, exclusively-locked file object, or None if a job holds it.
+    Call inside _thumbnail_lock_check()."""
     f = open(_THUMB_LOCK_PATH, "a")
     try:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -605,14 +777,17 @@ def _write_thumbnail_state(state: dict) -> None:
 
 
 def _read_thumbnail_state() -> dict:
+    # Checked before reading the file, so a finished job is never shown with
+    # progress from before it finished.
+    with _thumbnail_lock_check():
+        lock = _try_lock_thumbnail_job()
+        if lock:
+            lock.close()
     try:
         with open(_THUMB_STATE_PATH) as f:
             state = json.load(f)
     except (OSError, ValueError):
         state = dict(_THUMB_IDLE)
-    lock = _try_lock_thumbnail_job()
-    if lock:
-        lock.close()
     state["running"] = lock is None
     return state
 
@@ -640,6 +815,69 @@ def _run_thumbnail_job(lock, folder: str, pdfs: list[str], mode: str) -> None:
         lock.close()  # releases the flock
 
 
+_admin_failures: dict[tuple[str, str], list[float]] = {}
+_admin_failures_lock = threading.Lock()
+
+
+def _admin_device_serializer():
+    # Salted with the credentials, so changing them voids existing cookies.
+    return URLSafeTimedSerializer(
+        app.config["SECRET_KEY"], salt=f"admin-device:{EnvAdminUser().get_id()}"
+    )
+
+
+def _admin_device():
+    """ID of this browser if the built-in admin has signed in on it, else None."""
+    try:
+        return _admin_device_serializer().loads(
+            request.cookies.get(ADMIN_DEVICE_COOKIE, ""), max_age=ADMIN_DEVICE_MAX_AGE
+        )
+    except BadSignature:
+        return None
+
+
+def _remember_admin_device(response):
+    response.set_cookie(
+        ADMIN_DEVICE_COOKIE,
+        _admin_device_serializer().dumps(_admin_device() or secrets.token_hex(16)),
+        max_age=ADMIN_DEVICE_MAX_AGE,
+        httponly=True,
+        samesite="Lax",
+        secure=app.config["SESSION_COOKIE_SECURE"],
+    )
+    return response
+
+
+def _check_admin_password(password):
+    """True if correct, False if wrong, None if there were too many failures."""
+    # ProxyFix replaces remote_addr with the forwarded address, keeping the original.
+    original = request.environ.get("werkzeug.proxy_fix.orig", {})
+    device = _admin_device()
+    if device:
+        limits = {("device", device): ADMIN_LOGIN_CLIENT_LIMIT}
+    else:
+        limits = {
+            ("client", request.remote_addr or ""): ADMIN_LOGIN_CLIENT_LIMIT,
+            ("peer", original.get("REMOTE_ADDR") or ""): ADMIN_LOGIN_PEER_LIMIT,
+        }
+    now = time.monotonic()
+    with _admin_failures_lock:
+        for key, times in list(_admin_failures.items()):
+            times[:] = [t for t in times if now - t < ADMIN_LOGIN_WINDOW]
+            if not times:
+                del _admin_failures[key]
+        if any(len(_admin_failures.get(key, ())) >= limit for key, limit in limits.items()):
+            return None
+        if secrets.compare_digest(password.encode(), APP_PASSWORD.encode()):
+            for key in limits:
+                if key[0] != "peer":  # shared with other people
+                    _admin_failures.pop(key, None)
+            return True
+        for key in limits:
+            _admin_failures.setdefault(key, []).append(now)
+        return False
+
+
 def _register_failed_login(user):
     """Count a failed attempt and lock the account once the limit is reached."""
     # Added up by the database, so simultaneous attempts all count.
@@ -661,12 +899,16 @@ def login():
         password = form.password.data
         next_page = request.args.get("next")
         target = next_page if next_page and safe_redirect(next_page) else url_for("index")
-        # The env-var admin is a recovery account: constant-time check, never locked.
+        # The env-var admin is a recovery account: throttled, but never locked.
         if username == APP_USER:
-            if secrets.compare_digest(password.encode(), APP_PASSWORD.encode()):
+            correct = _check_admin_password(password)
+            if correct:
                 login_user(EnvAdminUser())
-                return redirect(target)
-            flash("Invalid username or password.", "danger")
+                return _remember_admin_device(redirect(target))
+            if correct is None:
+                flash("Too many failed attempts. Try again in a few minutes.", "danger")
+            else:
+                flash("Invalid username or password.", "danger")
         else:
             db_user = User.query.filter_by(username=username).first()
             if db_user and db_user.locked:
@@ -809,13 +1051,11 @@ def oidc_callback():
 
 @app.errorhandler(413)
 def payload_too_large(e):
-    return (
-        render_template(
-            "error.html",
-            error_message=f"That file is too large. The maximum upload size is {MAX_UPLOAD_MB} MB.",
-        ),
-        413,
-    )
+    if request.endpoint == "upload_file":
+        message = f"That file is too large. The maximum upload size is {MAX_UPLOAD_MB} MB."
+    else:
+        message = "That request is too large."
+    return render_template("error.html", error_message=message), 413
 
 
 @app.errorhandler(500)
@@ -991,9 +1231,12 @@ def read_book(filename):
         abort(404)
     record_opened(filename)
     history = db.session.get(ReadingHistory, (current_user.id, filename))
-    return render_template(
+    response = app.make_response(render_template(
         "reader.html", filename=filename, start_page=(history and history.page) or 1
-    )
+    ))
+    # A cached copy would reopen the book at an old page, on Back or Forward.
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.route("/progress", methods=["POST"])
@@ -1006,6 +1249,11 @@ def save_progress():
         return jsonify({"error": "Book not found"}), 404
     if not (page and pages and 1 <= page <= pages <= 1_000_000):
         return jsonify({"error": "Invalid page"}), 400
+    if request.form.get("initial") == "1":
+        # Sent on opening, before the reader has moved: never replaces a saved page.
+        history = db.session.get(ReadingHistory, (current_user.id, filename))
+        if history and history.page:
+            return "", 204
     record_opened(filename, page, pages)
     return "", 204
 
@@ -1017,17 +1265,20 @@ def upload_file():
         flash("Unauthorized access!", "danger")
         return redirect(url_for("index"))
 
-    if "file" not in request.files:
-        return redirect(request.url)
-    file = request.files["file"]
-    if file.filename == "":
-        return redirect(request.url)
+    file = request.files.get("file")
+    if file is None or file.filename == "":
+        flash("Choose a file to upload.", "danger")
+        return redirect(url_for("index"))
     if not safe_name(file.filename):
         flash("Invalid file name.", "danger")
         return redirect(url_for("index"))
     if file and allowed_file(file.filename):
         folder = app.config["UPLOAD_FOLDER"]
-        final_name = library_name(file.filename)
+        final_name = upload_target(file.filename)
+        # The thumbnail's name is the longest one stored.
+        if len(os.fsencode(final_name + ".jpg")) > MAX_NAME_BYTES:
+            flash("That file name is too long. Rename the file and try again.", "danger")
+            return redirect(url_for("index"))
         final_path = os.path.join(folder, final_name)
         replacing = os.path.exists(final_path)
         # The browser asks before replacing; this catches anything that
@@ -1040,20 +1291,28 @@ def upload_file():
         # never touches the library — in particular, never destroys the file
         # it was meant to replace. The dir lives inside the library (same
         # filesystem, so moving out of it is atomic); library scans skip dirs.
-        staging = tempfile.mkdtemp(dir=folder, prefix=".upload-")
+        remove_stale_staging()
+        staging = tempfile.mkdtemp(dir=folder, prefix=STAGING_PREFIX)
         try:
             staged_pdf = os.path.join(staging, final_name)
             if file.filename.rsplit(".", 1)[1].lower() == "epub":
                 staged_epub = os.path.join(staging, "upload.epub")
                 file.save(staged_epub)
                 try:
-                    with _pymupdf_lock:
-                        doc = pymupdf.open(staged_epub)
-                        pdf_bytes = doc.convert_to_pdf()
-                        doc.close()
-                    with open(staged_pdf, "wb") as f:
-                        f.write(pdf_bytes)
-                except Exception:
+                    convert_epub(staged_epub, staged_pdf)
+                except ConverterBusy:
+                    flash(
+                        "Another EPUB is still being converted, so yours was not added. "
+                        "Try again in a few minutes.", "warning",
+                    )
+                    return redirect(url_for("index"))
+                except subprocess.TimeoutExpired:
+                    return render_template(
+                        "error.html",
+                        error_message="Converting this EPUB to PDF took too long, so it was not added.",
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    app.logger.exception("Could not convert an EPUB")
                     return render_template(
                         "error.html",
                         error_message="Could not convert EPUB to PDF. The file may be malformed.",
@@ -1062,8 +1321,11 @@ def upload_file():
                 file.save(staged_pdf)
 
             staged_thumb = staged_pdf + ".jpg"
+            protected = False
             try:
                 generate_thumbnail(staged_pdf, staged_thumb)
+            except PasswordProtected:
+                protected = True  # fine to store, but has no thumbnail
             except Exception:
                 if replacing:
                     error_message = (
@@ -1084,7 +1346,10 @@ def upload_file():
             os.replace(staged_pdf, final_path)
             # Drop any .png left by the file this replaced; the .jpg is overwritten.
             remove_thumbnails(final_name)
-            os.replace(staged_thumb, final_path + ".jpg")
+            if not protected:
+                os.replace(staged_thumb, final_path + ".jpg")
+            if replacing:
+                forget_pages(final_name)
             set_added_now(final_name)
             _invalidate_cache()
             # The new file may be on another page, depending on the sort order.
@@ -1112,7 +1377,7 @@ def upload_check():
     filename = request.args.get("name", "")
     if not (safe_name(filename) and allowed_file(filename)):
         return jsonify({"exists": False})
-    final_name = library_name(filename)
+    final_name = upload_target(filename)
     exists = os.path.exists(os.path.join(app.config["UPLOAD_FOLDER"], final_name))
     return jsonify({"exists": exists, "name": final_name})
 
@@ -1122,6 +1387,8 @@ def upload_check():
 def uploaded_file(filename):
     # Openings are recorded by read_book(): viewers keep requesting parts of a
     # book while it is open, which would bring back history the user cleared.
+    if not (in_library(filename) or is_thumbnail(filename)):
+        abort(404)
     return send_from_directory(app.config["UPLOAD_FOLDER"], filename)
 
 
@@ -1134,7 +1401,7 @@ def delete_file():
 
     filename = request.form["filename"]
     file_path = os.path.join(app.config["UPLOAD_FOLDER"], filename)
-    if safe_name(filename) and os.path.isfile(file_path):
+    if in_library(filename):
         os.remove(file_path)
         remove_thumbnails(filename)
         _invalidate_cache()
@@ -1166,7 +1433,8 @@ def admin():
         password = form.password.data
         role = form.role.data
         email = (form.email.data or "").strip().lower() or None
-        if User.query.filter_by(username=username).first():
+        # The login form always takes APP_USER to mean the built-in admin.
+        if username == APP_USER or User.query.filter_by(username=username).first():
             flash("Username already exists.", "danger")
         elif email and User.query.filter(func.lower(User.email) == email).first():
             flash("Email already in use.", "danger")
@@ -1302,14 +1570,15 @@ def start_thumbnail_job():
     if mode not in ("missing", "all"):
         return jsonify({"error": "Invalid mode"}), 400
 
-    lock = _try_lock_thumbnail_job()
+    with _thumbnail_lock_check():
+        lock = _try_lock_thumbnail_job()
     if lock is None:
         return jsonify({"error": "A thumbnail job is already running"}), 409
 
     folder = app.config["UPLOAD_FOLDER"]
     with os.scandir(folder) as it:
         names = {e.name for e in it if e.is_file() and not e.name.startswith(".")}
-    pdfs = sorted(n for n in names if n.endswith(".pdf"))
+    pdfs = sorted(n for n in names if is_pdf(n))
     if mode == "missing":
         pdfs = [n for n in pdfs if f"{n}.jpg" not in names and f"{n}.png" not in names]
 
@@ -1425,6 +1694,7 @@ def _seed_added_dates():
 
 _check_default_credentials()
 init_db()
+remove_stale_staging()
 
 if __name__ == "__main__":
     app.run(port=3030, debug=False)

@@ -75,17 +75,19 @@ async function start() {
 
   let saved = null;
   let saveTimer;
-  function save() {
+  function save(initial = false) {
     clearTimeout(saveTimer);
     const page = viewer.currentPageNumber;
     if (page === saved) return;
     saved = page;
+    const body = new URLSearchParams({
+      filename: config.filename, page, pages: viewer.pagesCount, csrf_token: config.csrfToken,
+    });
+    if (initial) body.set('initial', '1'); // must not replace a page saved earlier
     fetch(config.progressUrl, {
       method: 'POST',
       keepalive: true, // finishes even if the tab is closing
-      body: new URLSearchParams({
-        filename: config.filename, page, pages: viewer.pagesCount, csrf_token: config.csrfToken,
-      }),
+      body,
     }).then((r) => {
       /* A signed-out session answers with a redirect to the login page. */
       if (r.ok && !r.redirected) {
@@ -119,7 +121,7 @@ async function start() {
     $('pageNumber').max = viewer.pagesCount;
     $('pageCount').textContent = `of ${viewer.pagesCount}`;
     showPage(first);
-    save();
+    save(true);
     viewer.pagesPromise.then(() => {
       if (!moved) viewer.currentPageNumber = first;
     });
@@ -128,7 +130,7 @@ async function start() {
     showPage(pageNumber);
     if (!moved) return;
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(save, 1000);
+    saveTimer = setTimeout(() => save(), 1000);
   });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && moved && viewer.pagesCount) save();

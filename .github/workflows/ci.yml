@@ -9,6 +9,8 @@ on:
 
 jobs:
   build-and-deploy:
+    # Manual runs from other branches would overwrite the published images.
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/beta'
     runs-on: ubuntu-latest
 
     steps:
@@ -24,8 +26,16 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          npm install -g semantic-release @semantic-release/commit-analyzer @semantic-release/npm @semantic-release/github @semantic-release/changelog @semantic-release/git @semantic-release/release-notes-generator
-          npx semantic-release
+          # The newest versions that support the Node.js version above.
+          npm install -g \
+            semantic-release@24.2.9 \
+            @semantic-release/commit-analyzer@13.0.1 \
+            @semantic-release/npm@12.0.2 \
+            @semantic-release/github@11.0.6 \
+            @semantic-release/changelog@6.0.3 \
+            @semantic-release/git@10.0.1 \
+            @semantic-release/release-notes-generator@14.1.1
+          semantic-release
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -60,9 +70,9 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            a0ne/docker-pdf-server:latest
+            a0ne/docker-pdf-server:${{ github.ref_name == 'main' && 'latest' || 'beta' }}
             a0ne/docker-pdf-server:${{ steps.set_version.outputs.version }}
-            ghcr.io/${{ github.repository_owner }}/docker-pdf-server:latest
+            ghcr.io/${{ github.repository_owner }}/docker-pdf-server:${{ github.ref_name == 'main' && 'latest' || 'beta' }}
             ghcr.io/${{ github.repository_owner }}/docker-pdf-server:${{ steps.set_version.outputs.version }}
 
       - name: Logout from GitHub Container Registry

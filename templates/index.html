@@ -1,10 +1,10 @@
 {% extends 'base.html' %}
 
 {% block nav_actions %}
-  {% if current_user.role in ["admin", "maintainer"] %}
-  <a href="/admin" class="icon-btn" title="Admin"><i class="fa-solid fa-gear"></i></a>
+  {% if current_user.role == "admin" %}
+  <a href="{{ url_for('admin') }}" class="icon-btn" title="Admin"><i class="fa-solid fa-gear"></i></a>
   {% endif %}
-  <a href="/logout" class="icon-btn" title="Sign out"><i class="fa-solid fa-arrow-right-from-bracket"></i></a>
+  <a href="{{ url_for('logout') }}" class="icon-btn" title="Sign out"><i class="fa-solid fa-arrow-right-from-bracket"></i></a>
 {% endblock %}
 
 {% block content %}
@@ -17,7 +17,7 @@
   <div class="toolbar">
 
     {% if current_user.role in ["admin", "maintainer"] %}
-    <form action="/upload" method="post" enctype="multipart/form-data" id="uploadForm" style="display:contents">
+    <form action="{{ url_for('upload_file') }}" method="post" enctype="multipart/form-data" id="uploadForm" style="display:contents">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
       <input type="hidden" name="overwrite" id="uploadOverwrite" value="" />
       <label class="upload-label" for="uploadFileInput" id="uploadLabel">
@@ -31,7 +31,7 @@
     </form>
     {% endif %}
 
-    <form id="searchForm" action="/search" method="get" style="display:contents" onsubmit="return validateSearch()">
+    <form id="searchForm" action="{{ url_for('search') }}" method="get" style="display:contents" onsubmit="return validateSearch()">
       <div class="search-wrap">
         <i class="fa-solid fa-magnifying-glass search-icon"></i>
         <input class="search-input" type="search" id="searchInput" name="query"
@@ -82,7 +82,7 @@
       <a href="{{ url_for('read_book', filename=file.file) }}" class="card-img-link">
         <div class="thumb-wrap">
           <img src="{{ url_for('uploaded_file', filename=file.thumbnail) }}" alt="{{ file.file }}" loading="lazy"
-            onerror="this.onerror=null;this.src='/static/pdf-file.png';this.classList.add('fallback-icon');" />
+            onerror="this.onerror=null;this.src='{{ url_for('static', filename='pdf-file.png') }}';this.classList.add('fallback-icon');" />
         </div>
       </a>
       {% set starred = file.file in favourites %}
@@ -303,7 +303,7 @@
     /* Only the check needs guarding; once a modal is open it covers the button. */
     var submitBtn = document.getElementById('uploadSubmitBtn');
     submitBtn.disabled = true;
-    fetch('/upload/check?name=' + encodeURIComponent(name))
+    fetch({{ url_for('upload_check') | tojson }} + '?name=' + encodeURIComponent(name))
       .then(function(r) { return r.json(); })
       .finally(function() { submitBtn.disabled = false; })
       .then(function(data) {

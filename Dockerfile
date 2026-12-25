@@ -12,5 +12,5 @@ RUN pip install --no-cache-dir -r requirements.txt
 EXPOSE 5000
 
 ENV FLASK_APP=app.py
-# Threads, so one slow download doesn't hold up everyone else.
-CMD ["gunicorn", "--worker-class", "gthread", "--threads", "8", "-b", "0.0.0.0:5000", "app:app"]
+# gevent, so slow or stalled connections don't hold up everyone else.
+CMD ["gunicorn", "--worker-class", "gevent", "-b", "0.0.0.0:5000", "app:app"]
