@@ -1,6 +1,11 @@
 FROM python:3.11-slim
 
 WORKDIR /app
+
+# Kept above the app code, so Docker only downloads PDF.js again when it changes.
+COPY fetch_pdfjs.py /app/
+RUN python fetch_pdfjs.py
+
 COPY . /app
 
 RUN pip install --no-cache-dir -r requirements.txt

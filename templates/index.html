@@ -79,7 +79,7 @@
     {% for file in files %}
     {% set starts = letter_starts.get(file.file) %}
     <div class="pdf-card{% if file.file == found %} found{% endif %}"{% if starts %} id="letter-{{ '0' if starts == '#' else starts }}"{% endif %}>
-      <a href="{{ url_for('read_book', filename=file.file) }}" target="_blank" class="card-img-link">
+      <a href="{{ url_for('read_book', filename=file.file) }}" class="card-img-link">
         <div class="thumb-wrap">
           <img src="{{ url_for('uploaded_file', filename=file.thumbnail) }}" alt="{{ file.file }}" loading="lazy"
             onerror="this.onerror=null;this.src='/static/pdf-file.png';this.classList.add('fallback-icon');" />
@@ -100,7 +100,7 @@
       </form>
       {% endif %}
       <div class="card-footer">
-        <a href="{{ url_for('read_book', filename=file.file) }}" target="_blank" class="pdf-name"
+        <a href="{{ url_for('read_book', filename=file.file) }}" class="pdf-name"
           title="{{ file.file | display_title }}">
           {{ file.file | display_title | shorten_middle(32) }}
         </a>
@@ -228,14 +228,15 @@
     }
   });
 
-  /* Books open in another tab; catch up on return. The short wait lets the
-     reader finish saving its page. */
-  document.addEventListener('visibilitychange', function () {
+  /* Catch up on return from a book, in this tab or another. The short wait lets
+     the reader finish saving its page. */
+  function refreshRecent() {
     if (document.hidden || !recentBox) return;
     setTimeout(function () {
       fetch({{ url_for('recent_row') | tojson }}).then(checked).then(showRecent).catch(function () {});
     }, 300);
-  });
+  }
+  document.addEventListener('visibilitychange', refreshRecent);
 
   /* Bring the book from "Show" (?find=) into view. */
   var foundCard = document.querySelector('.pdf-card.found');
@@ -243,9 +244,16 @@
 
   /* After Back, browsers may restore the last picked option over an older list;
      go back to the order this page was rendered with. */
-  window.addEventListener('pageshow', function () {
+  window.addEventListener('pageshow', function (event) {
     var options = document.getElementById('sort').options;
     for (var i = 0; i < options.length; i++) options[i].selected = options[i].defaultSelected;
+
+    /* Back from a book: the browser may be showing the page as it was before. */
+    var navigation = performance.getEntriesByType('navigation')[0];
+    if (event.persisted || (navigation && navigation.type === 'back_forward')) {
+      if ({{ (sort_order == 'recent') | tojson }}) window.location.reload();
+      else refreshRecent();
+    }
   });
 
   /* ── Upload ── */

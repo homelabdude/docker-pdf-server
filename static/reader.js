@@ -14,6 +14,18 @@ function fail(error) {
   status.append(link);
 }
 
+/* Go back to the same page, sort and search in the library when the book was
+   opened from there. Otherwise the link opens the library's first page. */
+$('backToLibrary').addEventListener('click', (event) => {
+  if (event.ctrlKey || event.metaKey || event.shiftKey || !document.referrer) return;
+  const from = new URL(document.referrer);
+  if (from.origin === location.origin && config.libraryUrls.includes(from.pathname)
+      && history.length > 1) {
+    event.preventDefault();
+    history.back();
+  }
+});
+
 async function start() {
   const base = new URL(config.pdfjsUrl, location.href).href;
   const pdfjs = await import(base + 'build/pdf.min.mjs');

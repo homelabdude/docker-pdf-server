@@ -11,6 +11,9 @@ venv/
 .venv/
 env/
 
+# Downloaded during the build by fetch_pdfjs.py
+static/pdfjs/
+
 # Not needed at runtime
 .git/
 .github/

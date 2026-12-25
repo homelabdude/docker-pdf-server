@@ -11,7 +11,7 @@
 {% block content %}
 <div class="reader">
   <div class="reader-bar">
-    <a href="{{ url_for('index') }}" class="icon-btn" title="Library" aria-label="Library"><i class="fa-solid fa-book-open"></i></a>
+    <a href="{{ url_for('index') }}" class="reader-back" id="backToLibrary" title="Back to the library"><i class="fa-solid fa-arrow-left"></i> Library</a>
     <span class="reader-title" title="{{ filename | display_title }}">{{ filename | display_title }}</span>
     <div class="reader-group">
       <button type="button" class="icon-btn" id="prevPage" title="Previous page" aria-label="Previous page"><i class="fa-solid fa-chevron-left"></i></button>
@@ -43,6 +43,7 @@
     'csrfToken': csrf_token(),
     'bookUrl': url_for('uploaded_file', filename=filename),
     'readUrl': url_for('read_book', filename=filename),
+    'libraryUrls': [url_for('index'), url_for('search')],
     'progressUrl': url_for('save_progress'),
     'pdfjsUrl': url_for('static', filename='pdfjs/'),
   } | tojson }};

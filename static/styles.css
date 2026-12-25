@@ -1165,6 +1165,25 @@ body {
   border-bottom: 1px solid var(--border);
 }
 
+.reader-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-shrink: 0;
+  padding: 0.45rem 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  color: var(--text-primary);
+  font-size: 0.85rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.reader-back:hover {
+  background: var(--bg);
+  color: var(--text-primary);
+}
+
 .reader-title {
   flex: 1 1 120px;
   min-width: 0;

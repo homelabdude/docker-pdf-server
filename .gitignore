@@ -20,6 +20,10 @@ instance/
 # Ignore macOS .DS_Store files
 .DS_Store
 
+# Ignore PDF.js, downloaded by fetch_pdfjs.py
+static/pdfjs/
+.pdfjs-*/
+
 # Ignore Python bytecode
 __pycache__/
 

@@ -115,6 +115,8 @@ user sign in with SSO, set their email on the admin page. The env-var admin acco
 - Then run `source venv/bin/activate` on Linux/macOS.
 - If on Windows, run `env/Scripts/activate.bat` in CMD or `env/Scripts/Activate.ps1`for PowerShell.
 - Then run `pip install -r requirements.txt`
+- Run `python fetch_pdfjs.py` once to download [PDF.js](https://github.com/mozilla/pdf.js), which the built-in reader uses.
+  The Docker build does this for you.
 - After that, you can start your app server for development by running `python3 app.py` or `python app.py`
 - If you want to build a docker image you can do so by running `docker build . -t docker-pdf-server:latest`
 
