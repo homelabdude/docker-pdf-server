@@ -1,3 +1,10 @@
+# [1.12.0-beta.2](https://github.com/homelabdude/docker-pdf-server/compare/v1.12.0-beta.1...v1.12.0-beta.2) (2026-12-25)
+
+
+### Features
+
+* Major refactor with feature additions to makr favourites, sort enhancements and a ([1af7874](https://github.com/homelabdude/docker-pdf-server/commit/1af7874f6e30e1efea32fedce8b12e1bd8a6be53))
+
 # [1.12.0-beta.1](https://github.com/homelabdude/docker-pdf-server/compare/v1.11.0...v1.12.0-beta.1) (2026-12-25)
 
 
