@@ -1,3 +1,15 @@
+# [1.12.0-beta.3](https://github.com/homelabdude/docker-pdf-server/compare/v1.12.0-beta.2...v1.12.0-beta.3) (2026-12-25)
+
+
+### Bug Fixes
+
+* fix threding issues ([229578b](https://github.com/homelabdude/docker-pdf-server/commit/229578bf5357ff79b97134fd8269ca3221f0013d))
+
+
+### Features
+
+* pull pdfjs in build time ([e2cf796](https://github.com/homelabdude/docker-pdf-server/commit/e2cf796501ebc0ca29b8fc083af073241283da4e))
+
 # [1.12.0-beta.2](https://github.com/homelabdude/docker-pdf-server/compare/v1.12.0-beta.1...v1.12.0-beta.2) (2026-12-25)
 
 
