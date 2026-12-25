@@ -1,0 +1,25 @@
+# User data: never bake it into an image. The .gitkeep files keep the folders.
+library/*
+!library/.gitkeep
+instance/*
+!instance/.gitkeep
+
+# Secrets and local environments
+**/.env
+**/.env.*
+venv/
+.venv/
+env/
+
+# Not needed at runtime
+.git/
+.github/
+.gitignore
+.dockerignore
+.idea/
+.vscode/
+**/.DS_Store
+**/__pycache__/
+**/*.pyc
+Dockerfile
+screenshots/
